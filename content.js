@@ -6,6 +6,14 @@
   
   // lowercased map/dictionary (name, information) 
   const profInfo = new Map();
+  const aliasToCanonical = new Map();
+  const byLast = new Map(); // last name (and hyphen parts) -> array of prof objects
+
+  function addToByLast(last, prof) {
+    const k = last.toLowerCase();
+    if (!byLast.has(k)) byLast.set(k, []);
+    byLast.get(k).push(prof);
+  }
 
   for (const p of data) {
     let rawFirst = (p.firstName || "").trim(); 
@@ -19,6 +27,7 @@
     if (rawFirst.includes(" ")) {
       // add only the first token if there's a space
       firstVariants.push(rawFirst.split(/\s+/)[0]);
+      // console.log(firstVariants[1]);
     }
 
     // All possible last name variants
@@ -29,28 +38,75 @@
         lastVariants.push(part);
       });
     }
+    if (lastRaw.includes("'")) {
+      lastVariants.push(lastRaw.replace("'", ""));
+      // console.log(lastVariants);
+    }
+    if (lastRaw.includes("ñ")) {
+      lastVariants.push(lastRaw.replace("ñ", "n"));
+      // console.log(lastVariants);
+    }
+
+    const canonical = `${rawFirst} ${lastRaw}`.toLowerCase();
 
     // Add every combination to the map
     for (const f of firstVariants) {
       for (const l of lastVariants) {
-        const full = `${f} ${l}`.trim().toLowerCase();
-        profInfo.set(full, p);
+        const variant = `${f} ${l}`.toLowerCase().trim();
+        aliasToCanonical.set(variant, canonical);
+        // Store once per canonical key (doesn't matter if we overwrite with same p)
+        profInfo.set(canonical, p);
+        profInfo.set(variant, p)
+        addToByLast(l,p)
       }
     }
+
+    // console.log("hello" + aliasToCanonical.get("karen christian"));
   }
 
 
   // Create regex of all names to find them in the page
-  const names = Array.from(profInfo.keys()); 
+  function escapeTokenForRegex(s) {
+    // Escape meta, allow optional straight/curly apostrophes within tokens
+    return s
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/['\u2019\u02BC]/g, "['\\u2019\\u02BC]?");
+  }
+
+  function aliasToRegex(alias) {
+    const parts = alias.trim().split(/\s+/).map(escapeTokenForRegex);
+    const joiner = "(?:[ \\u00A0]+|[-\\u2013\\u2014])"; // space/NBSP OR any dash (hyphen, en, em)
+
+    // Final token from data, e.g., "christian"
+    const last = parts.pop() || "";
+
+    // Allow:
+    //   - optional pre-hyphen token: "<Word>-" before last (e.g., "munoz-")
+    //   - the last itself
+    //   - optional post-hyphen token: "-<Word>" after last (just in case)
+    //
+    // \p{L}+ lets us match letters in any language; apostrophes inside tokens allowed, too.
+    const word = "\\p{L}+(?:['\\u2019\\u02BC]\\p{L}+)*";
+    const dash = "[-\\u2013\\u2014]";
+
+    const lastPat = `(?:${word}${dash})?${last}(?:${dash}${word})?`;
+
+    // Rebuild the pattern with any leading parts joined flexibly
+    const head = parts.length ? parts.join(joiner) + joiner : "";
+    return head + lastPat;
+  }
+
+  // Build namesRegex from your alias keys (aliasToCanonical keys)
+  const aliases = [...aliasToCanonical.keys()];
   const namesRegex = new RegExp(
-    `(?<!\\p{L})(?:${names.map(escapeRegex).join("|")})(?!\\p{L})`,
+    `(?<!\\p{L})(?:${aliases.map(aliasToRegex).join("|")})(?!\\p{L})`,
     "giu"
   );
 
   // Once changes to the page have stopped for 150ms call decorate names whcih wraps the names in a spans
   const scan = debounce(() => {
-    replaceNames(document.body, namesRegex);
-    addMissingProfessorWrappers();
+    replaceNames(document.body, namesRegex, profInfo);
+    addMissingProfessorWrappers(byLast);
   }, 150);
 
   // Dont create a new popup from the name within the popup
@@ -79,12 +135,36 @@ function slugify(s){ return normalizeName(s).replace(/[^a-z0-9]+/g,"-"); }
 function getInstructorNamePs(doc=document) {
   const out = new Set();
 
-  doc.querySelectorAll('div[role="gridcell"][header="Instructor"]')
-    .forEach(cell => {
-      const p = cell.querySelector('p.cx-MuiTypography-root.cx-MuiTypography-body1')
-            || cell.querySelector('p[class*="MuiTypography-body1"]');
-      if (p) out.add(p);
-    });
+  function handleP(p) {
+    if (!p) return;
+    const txt = (p.textContent || "").trim();
+    if (!txt) return;
+
+    // split by comma if multiple instructors are listed
+    const parts = txt.split(/\s*,\s*/).filter(Boolean);
+
+    if (parts.length > 1) {
+      // Replace the original <p> with separate spans so later code sees them separately
+      p.textContent = "";
+      for (const name of parts) {
+        const span = document.createElement("span");
+        span.textContent = name;
+        // add a space after each to keep layout
+        p.appendChild(span);
+        p.appendChild(document.createTextNode(" "));
+      }
+      // add each new span as a "p-like" node to process
+      p.querySelectorAll("span").forEach(s => out.add(s));
+    } else {
+      out.add(p);
+    }
+  }
+
+  doc.querySelectorAll('div[role="gridcell"][header="Instructor"]').forEach(cell => {
+    const p = cell.querySelector('p.cx-MuiTypography-root.cx-MuiTypography-body1')
+           || cell.querySelector('p[class*="MuiTypography-body1"]');
+    handleP(p);
+  });
 
   doc.querySelectorAll('dt').forEach(dt => {
     const label = (dt.textContent || '').trim();
@@ -93,16 +173,46 @@ function getInstructorNamePs(doc=document) {
     while (sib && sib.tagName !== 'DD') sib = sib.nextElementSibling;
     if (!sib) return;
     const p = sib.querySelector('p.cx-MuiTypography-root.cx-MuiTypography-body1')
-          || sib.querySelector('p[class*="MuiTypography-body1"]');
-    if (p) out.add(p);
+           || sib.querySelector('p[class*="MuiTypography-body1"]');
+    handleP(p);
   });
 
   return [...out];
 }
 
-function addMissingProfessorWrappers() {
+function normalizeSpaces(s) {
+  return (s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function resolveByFirstInitialAndLast(displayName, byLast) {
+  const s = normalizeSpaces(displayName).toLowerCase();
+  const parts = s.split(" ");
+  if (parts.length < 2) return null;
+
+  // first token = whatever the page shows ("dan", "d.", "danny", etc.)
+  const firstToken = parts[0].replace(/\./g, ""); // strip periods
+  const lastToken  = parts[parts.length - 1].replace(/[.,;:]+$/, ""); // strip trailing punctuation
+
+  if (!firstToken || !lastToken) return null;
+
+  const prefix = firstToken.slice(0,2); // ONLY the first letter matters
+  // console.log(initial);
+  // console.log(lastToken);
+  // console.log(byLast.get(lastToken));
+  
+  // console.log(byLast.get(lastToken));
+  const candidates = (byLast.get(lastToken) || []).filter(prof =>
+    (prof.firstName || "").toLowerCase().startsWith(prefix)
+  );
+  // console.log(candidates);
+
+  // Only accept if unambiguous
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+function addMissingProfessorWrappers(byLast) {
   for (const p of getInstructorNamePs(document)) {
-    if (p.closest('#popup,[popup-ignore="1"]')) continue;
+    if (p.closest('#poly-tooltip,[data-poly-ignore="1"]')) continue; // keep your selectors:contentReference[oaicite:2]{index=2}
 
     const hasFound   = !!p.querySelector('.prof-name');
     const hasAddWrap = !!p.querySelector('.poly-add-wrap');
@@ -115,19 +225,94 @@ function addMissingProfessorWrappers() {
 
     if (!hasFound && !hasAddWrap) {
       const nameEl = p.querySelector('span[aria-hidden="false"]') || p;
-      const name = (nameEl.textContent || "").trim();
-      if (!name) continue;
-      if(name.toLowerCase() == "staff") continue;
+      const displayName = (nameEl.textContent || "").trim();
+      if (!displayName) continue;
+      if (displayName.toLowerCase() === "staff") continue;
 
+      // NEW: try “any first name starting with same letter + matching last name”
+      const overrides = new Map([
+        ["guy bates", "g.w bates"],
+        ["william hesselgrave", "bill hesselgrave"],
+        ["thomas bensky", "tom bensky"],
+        ["lizza demsetz", "elizabeth demsetz"],
+        ["ryan walter", "walter ryan"],
+        ["patti piburn", "patricia piburn"],
+        ["dahlia hafez", "dhalia hafez"],
+        ["tom di santo", "tom disanto"],
+        ["beth reynolds", "elizabeth reynolds"],
+        ["rodrigo manjarin", "rodrigo manjarin arredondo"],
+        ["kristin hardy", "kristin hardy lema"],
+        ["clinton francis", "cilnton francis"],
+        ["robert crockett", "bob crockett"],
+        ["setareh pouraghabagher", "sisi pouraghabagher"],
+        ["james kaney", "jim kaney"],
+        ["robert banfield", "dan banfield"],
+        ["kevin lertwachara", "kaveepan lertwachara"],
+        ["jim burleson", "james burleson"],
+        ["frank kopcinski", "frank kopcinksi"],
+        ["hh palandoken", "hasan palandoken"],
+        ["victoria zamora", "erin zamora"],
+        ["james mealy", "bryan mealy"],
+        ["hisham assal", "assal hisham"],
+        ["alex dekhtyar", "dekhtyar alexander"],
+        ["clay mckell", "kenneth mckell"],
+        ["carlos alvarenga", "carlos diaz alvarenga"],
+        ["william fitzhenry", "bill fitzhenry"],
+        ["aaron rodrigues", "aaron rodriguez"],
+        ["thomas trice", "tom trice"],
+        ["ginni callow", "virginia callow"],
+        ["john pan", "jianbiao pan"],
+        ["ahmed deif", "deif ahmed"],
+        ["tony prado", "antonio prado"],
+        ["césar torres bustamante", "cesar bustamante"],
+        ["marie yeung", "po marie yeung"],
+        ["amanda emberley", "amanda emberly"],
+        ["bill murray", "william murray"],
+        ["charlene birdsong", "birdsong charlene"],
+        ["yiwen chiu", "yi wen chiu"],
+        ["chris den hartog", "christopher den hartog"],
+        ["christopher nelson", "chris nelson"]
+      ])
+      let lower = displayName.toLowerCase();
+      const polyName = overrides.get(lower)
+      if(polyName){
+        p.textContent = '';
+        const span = document.createElement('span');
+        span.className = 'prof-name';
+        const canonical = polyName;
+        // console.log("poly name: " + polyName);
+        span.dataset.name = canonical; // your popup looks up by this key
+        span.textContent = displayName; // keep the page’s shown text ("Dan Biezad" / "D. Biezad")
+        p.appendChild(span);
+        polyName = null;
+        continue;
+      }
+      const prof = resolveByFirstInitialAndLast(displayName, byLast);
+      if (prof) {
+        console.log(prof);
+        // upgrade to a real .poly-name span so the existing hover popup works
+        p.textContent = '';
+        const span = document.createElement('span');
+        span.className = 'prof-name';
+        const canonical = `${prof.firstName} ${prof.lastName}`.toLowerCase();
+        span.dataset.name = canonical; // your popup looks up by this key
+        span.textContent = displayName; // keep the page’s shown text ("Dan Biezad" / "D. Biezad")
+        p.appendChild(span);
+        continue;
+      }
+      
+
+      // unchanged fallback
       p.textContent = '';
       const wrap = document.createElement('span');
       wrap.className = 'poly-add-wrap';
-      wrap.dataset.nameShown = name;          // used by the floating button
-      wrap.textContent = name;
+      wrap.dataset.nameShown = displayName;
+      wrap.textContent = displayName;
       p.appendChild(wrap);
     }
   }
 }
+
 
 
 (function installAddButton(){
@@ -195,16 +380,13 @@ function addMissingProfessorWrappers() {
     hideTimer = setTimeout(hideIfNotHovering, 150);
   }
 
-  // Show on hover of ANY missing-name wrapper
   document.addEventListener('mouseenter', (e) => {
     const wrap = e.target?.closest?.('.poly-add-wrap');
     if (!wrap) return;
-    // cache clean text for form
     wrap.dataset.nameShown = (wrap.firstChild?.textContent || wrap.textContent || '').trim();
     showFor(wrap);
   }, true);
 
-  // Hide only after leaving both the name and the button
   document.addEventListener('mouseleave', (e) => {
     if (e.target?.closest?.('.poly-add-wrap')) scheduleHide();
   }, true);
@@ -218,16 +400,10 @@ function addMissingProfessorWrappers() {
 })();
 
 
-
-
-// tie into your existing scan:
-const scan = debounce(() => {
-  replaceNames(document.body, NAME_RE);   // your existing step
-  addMissingProfessorWrappers();           // then add wrappers for not-found
-}, 150);
-
-// your MutationObserver already calls scan(); just keep it that way.
-
+// const scan = debounce(() => {
+//   replaceNames(document.body, NAME_RE, (shownLower) => aliasToCanonical.get(shownLower)); 
+//   // addMissingProfessorWrappers();           
+// }, 150);
 
 
 
@@ -236,7 +412,7 @@ function escapeRegex(s){ return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 
 
 // Wrapping name matches in spans kmsss
-function replaceNames(root, regex) {
+function replaceNames(root, regex, profInfo) {
   const walker = document.createTreeWalker( //TreeWalker iterates through all nodes like a tree to find matches
     root, 
     NodeFilter.SHOW_TEXT, //SHOW_TEXT says to consider only text nodes
@@ -247,10 +423,22 @@ function replaceNames(root, regex) {
         if (p.closest("script,style,noscript,template,svg,canvas,math,#popup,[popup-ignore='1']")) // Don't touch text inside any of these containers to avoid corrupting the page's code. Also don't touch any of my overlay code
           return NodeFilter.FILTER_REJECT;
         if (p.closest(".prof-name")) return NodeFilter.FILTER_REJECT; // already wrapped so I don't need to do it again
-        const t = node.nodeValue;
-        if (!t || !t.trim()) return NodeFilter.FILTER_REJECT; // Avoid nodes with only whitespace
+        const tt = node.nodeValue;
+        if (!tt || !tt.trim()) return NodeFilter.FILTER_REJECT; // Avoid nodes with only whitespace
         regex.lastIndex = 0;
-        return regex.test(t) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        const tRaw = node.nodeValue || "";
+        // normalize and REMOVE any apostrophe-like char
+        const t = tRaw.normalize("NFKC").replace(/['\u2019\u02BC]/g, "");
+
+        // debug: show when any kind of apostrophe was present
+        if (/['\u2019\u02BC]/.test(tRaw)) {
+          // console.log("had apos:", JSON.stringify(tRaw), "->", JSON.stringify(t));
+          // console.log(t.trim() && regex.test(t));
+        }
+
+        return t.trim() && regex.test(t) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+
+        // return regex.test(t) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
       }
     }
   );
@@ -258,10 +446,10 @@ function replaceNames(root, regex) {
   //  Add all of the accepted nodes to nodes array
   const nodes = [];
   while (walker.nextNode()) nodes.push(walker.currentNode);
-
   // For each node replace the matches
   for (const textNode of nodes) {
-    const txt = textNode.nodeValue; // Raw text inside node
+    const txt = textNode.nodeValue.normalize("NFKC").replace(/['\u2019\u02BC]/g, ""); // Raw text inside node
+    // console.log(txt);
     regex.lastIndex = 0; // Start scanning from beginning of string
 
     // Creates a lightweight offscreen DOM tree
@@ -270,6 +458,7 @@ function replaceNames(root, regex) {
     // Last will track the end index of the last text segment we looked at
     let last = 0, m;
     // Loop through the regex until no more matches are found
+    const norm = txt.normalize("NFKC").replace(/[\u2019\u02BC]/g, "'");
     while ((m = regex.exec(txt)) !== null) {
       // m.index is where the match starts
       // m[0] is the matched text(the prof name)
@@ -278,15 +467,48 @@ function replaceNames(root, regex) {
       // Essentially slice out any text from last to start because its not a match and append it as plain text node
       if (start > last) frag.appendChild(document.createTextNode(txt.slice(last, start)));
       // Create the span for the matched name
-      const span = document.createElement("span");
-      span.className = "prof-name";
+      // const span = document.createElement("span");
+      // span.className = "prof-name";
       // span.style = "background: #f4dd76ff;" // highlight if I want idk
       // The exact string of the match
+      // inside replaceNames(...) loop
       const shown = txt.slice(start, end);
-      // Set the span to have the match string
-      span.textContent = shown;
-      // Stores the lowercase version to use to lookup professor in the map
-      span.dataset.name = shown.toLowerCase(); 
+      const lower = shown.toLowerCase();
+      let canonical = lower;
+      if(lower.includes('-')){
+        console.log(lower);
+        if(!profInfo.get(canonical)){
+          console.log("split");
+          let [first,last] = canonical.split(" ");
+          lasts = last.split("-");
+          let variants = [
+            `${first} ${lasts[0]}`,
+            `${first} ${lasts[1]}`
+          ]
+          console.log(variants[0]);
+          console.log(variants[1]);
+          if(profInfo.get(variants[0])){
+            console.log("first: " + variants[0]);
+            canonical = variants[0];
+          }else if(profInfo.get(variants[1])){
+            console.log("second");
+            canonical = variants[1];
+          }
+          else{
+            console.log("neither");
+            continue;
+          }
+        }
+      }
+
+      const span = document.createElement("span");
+      span.className    = "prof-name";
+      span.textContent  = shown;       
+      span.dataset.name = canonical;
+
+ 
+      // console.log("idk: " +canonical)
+
       // Append as a span instead of plain text node
       frag.appendChild(span);
         // Change last to now be the end of this match
@@ -299,6 +521,44 @@ function replaceNames(root, regex) {
     textNode.parentNode.replaceChild(frag, textNode);
   }
 }
+
+function normForKeys(s) {
+  return (s || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/['\u2019\u02BC]/g, "")   // drop apostrophes for keying
+    .replace(/[\u2010-\u2015]/g, "-")  // unify dashes
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function aliasCandidatesFromShown(shown) {
+  const s = normForKeys(shown);
+  const toks = s.split(" ");
+  if (toks.length < 2) return [];
+
+  const first = toks[0].replace(/\.+$/, "");   // strip only trailing dots from first token
+  const rest  = toks.slice(1);                 // everything after first
+
+  const outs = new Set();
+
+  // Try last 3 tokens down to last 1 token as the last name
+  for (let k = Math.min(3, rest.length); k >= 1; k--) {
+    const last = rest.slice(rest.length - k).join(" ");       // e.g., "st. john"
+    outs.add(`${first} ${last}`);
+    outs.add(`${first} ${last.replace(/\./g, "")}`);          // dotless
+    outs.add(`${first} ${last.replace(/-/g, " ")}`);          // dash -> space
+    outs.add(`${first} ${last.replace(/-/g, " ").replace(/\./g, "")}`); // both
+  }
+
+  return [...outs];
+}
+
+
+
+
+
 
 function installHoverPopup(doc, profInfo) {
   if (doc.popupAdded) return;
@@ -369,13 +629,14 @@ function installHoverPopup(doc, profInfo) {
 
   function showPopupFor(element) {
     // Sets the current prof element of the popup to be the prof-name span element
+    // console.log(element);
     curProf = element;
 
     // find info from map
-    const shown = element.textContent.trim();
-    const key = shown.toLowerCase();
+    const key = element.dataset.name || element.textContent.trim().toLowerCase();
     const obj = profInfo.get(key);
-
+    
+    
     renderPopup(content, obj);
     pinned = true; // hovering the name counts as pinned
     popup.style.display = "block";
@@ -603,7 +864,7 @@ function installHoverPopup(doc, profInfo) {
     }, { passive: true });
     
     const closePanel = () => {
-      console.log("closing panel");
+      // console.log("closing panel");
       floatNavOpen = false;
       floatNav.style.display = "none";
     };
